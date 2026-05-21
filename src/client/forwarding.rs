@@ -3,11 +3,12 @@ use std::thread;
 use tokio::io::{AsyncWriteExt, WriteHalf};
 use tokio::net::TcpStream;
 use tokio::sync::Mutex;
+use crate::client::StreamData;
 use crate::utils::debug_mode;
 
 pub async fn forward_to_peer(
     stream_mutex: Arc<Mutex<WriteHalf<TcpStream>>>,
-    raw_msg: &str,
+    raw_msg: &StreamData,
 ) -> String {
     debug_mode::log("🔐 Locking destination stream to send...");
     let mut stream = stream_mutex.lock().await;

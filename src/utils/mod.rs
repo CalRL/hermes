@@ -2,7 +2,6 @@ use std::net::IpAddr;
 use dotenv::dotenv;
 use std::env;
 
-pub mod message;
 pub mod debug_mode;
 pub mod config;
 

@@ -1,24 +1,35 @@
-use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
-use std::sync::Arc;
-use std::time::SystemTime;
-use json::{array, JsonValue};
-use reqwest::{Client, Method, Url};
-use time::format_description::well_known;
-use time::OffsetDateTime;
+use crate::client::forwarding::forward_to_peer;
 use crate::utils::{config, debug_mode};
 use crate::SharedConnections;
+use reqwest::Client;
+use serde::{Deserialize, Serialize};
+use std::fmt::Formatter;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
+use time::format_description::well_known;
+use time::OffsetDateTime;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, WriteHalf};
 use tokio::net::TcpStream;
-use tokio::sync::{Mutex};
+use tokio::sync::Mutex;
 use tokio::time::Instant;
-use log::debug;
-use crate::client::forwarding::forward_to_peer;
-use crate::utils::message::JSONMessage;
 
 mod forwarding;
 mod lookup;
 pub(crate) mod api;
 
+#[derive(Serialize, Deserialize, Debug)]
+pub struct StreamData {
+    source: String,
+    destination: String,
+    content: String,
+    timestamp: Option<String>
+}
+
+impl std::fmt::Display for StreamData {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        write!(f, "SRC {}, DST {}, CONTENT: {}, TIMESTAMP: {:?}", self.source, self.destination, self.content, self.timestamp)
+    }
+}
 pub async fn handle_connection(
     stream: TcpStream,
     addr: String,
@@ -27,18 +38,20 @@ pub async fn handle_connection(
     debug_mode::log(&format!("[{}] Initializing connection handler", addr));
 
     // Init
-    let (reader, mut writer) = tokio::io::split(stream);
-    let writer = Arc::new(Mutex::new(writer));
+    let (reader, write_half) = tokio::io::split(stream);
+    let writer = Arc::new(Mutex::new(write_half));
 
-    let addr_for_writer = addr.clone();
     let addr_for_reader = addr.clone();
 
     // Store sender
+    let start = Instant::now();
     {
         debug_mode::log(&format!("[{}] Registering sender in map", addr));
         let mut map = connections.write().await;
         map.insert(addr.clone(), Arc::clone(&writer));
     }
+
+    debug_mode::log(&format!("Sender storing time: {}", start.elapsed().as_nanos()));
 
     // Reader task
     let connections_reader = Arc::clone(&connections);
@@ -48,55 +61,55 @@ pub async fn handle_connection(
 
         let mut reader = BufReader::new(reader).lines();
         while let Ok(Some(line)) = reader.next_line().await {
+            let start = Instant::now();
             debug_mode::log("-------------------------------------------------------------");
             debug_mode::log(&format!("[{}] Reader: > {}", addr_for_reader, line));
+            let deserializer: Result<StreamData, serde_json::Error > = serde_json::from_str(&line);
+            let Ok(mut parsed) = deserializer else {
+                continue
+            };
 
-            match json::parse(&line) {
-                Ok(mut parsed) => {
-                    debug_mode::log(&format!("{}", parsed));
+            debug_mode::log(&format!("{:?}", parsed));
 
-                    let parts: Vec<&str> = addr_for_reader.split(":").collect();
-                    let source: JsonValue = JsonValue::String(parts[0].to_string());
-                    debug_mode::log(source.as_str().unwrap());
-                    parsed["source"] = source.clone();
+            let parts: Vec<&str> = addr_for_reader.split(":").collect();
+            let Some(source) = parts.get(0) else {
+                continue
+            };
+            debug_mode::log(*source);
+            parsed.source = source.to_string();
 
-                    let formatted: &str = &format!("New source: {}", source.clone());
-                    debug_mode::log(formatted);
+            let formatted: &str = &format!("New source: {}", source.clone());
+            debug_mode::log(formatted);
 
-                    debug_mode::log(&format!(
-                        "JSON Dump: {}",
-                        parsed.clone().dump()
-                    ));
+            debug_mode::log(&format!(
+                "JSON Dump: {}",
+                &parsed
+            ));
 
-                    if let Some(dest_ip) = parsed["destination"].as_str() {
-                        if let Some((resolved_ip, stream_mutex)) =
-                            resolve_ip(dest_ip, Arc::clone(&connections_reader)).await
-                        {
+            debug_mode::log(&format!("Parsing took: {}ns", start.elapsed().as_nanos()));
+            let start = Instant::now();
+            if let Some((resolved_ip, stream_mutex)) =
+                resolve_ip(&parsed.destination.as_str(), Arc::clone(&connections_reader)).await
+            {
 
-                            let result = forward_to_peer(stream_mutex, &parsed.dump()).await;
-                            debug_mode::log(&format!("[FORWARD to {}] {}", resolved_ip, result));
-                            //reply_to_sender(&addr_for_reader, &result, connections_reader.clone()).await;
-                            log_to_api(parsed.clone()).await.expect("TODO: panic message");
-                            if let Some(logger) = api::get_logger() {
-                                let _ = api::send_to_logger(parsed);
-                            }
+                let result = forward_to_peer(stream_mutex, &parsed).await;
+                debug_mode::log(&format!("[FORWARD to {}] {}", resolved_ip, result));
+                reply_to_sender(&addr_for_reader, &result, connections_reader.clone()).await;
+                //log_to_api(parsed.clone()).await.expect("TODO: panic message");
+                // if let Some(logger) = api::get_logger() {
+                //     let _ = api::send_to_logger(parsed);
+                // }
 
-                        } else {
-                            debug_mode::log(&format!("[WARN] No connection for {}", dest_ip));
-                            reply_with_error(&addr_for_reader, &format!("Destination {} not connected", dest_ip), connections_reader.clone()).await;
-                            let mut json = parsed;
-                            json["content"] = JsonValue::from("fail, no dest");
-                            log_to_api(json.clone()).await.expect("TODO: panic message");
-                            if let Some(logger) = api::get_logger() {
-                                let _ = api::send_to_logger(json);
-                            }
-                        }
-                    }
-                }
-                Err(e) => {
-                    debug_mode::log(&format!("[WARN] Failed to parse JSON: {}", e));
-                }
+            } else {
+                debug_mode::log(&format!("[WARN] No connection for {}", &parsed.destination));
+                reply_with_error(&addr_for_reader, &format!("Destination {} not connected", &parsed.destination), connections_reader.clone()).await;
+                parsed.content = "fail, no dest".into();
+                //log_to_api(json.clone()).await.expect("TODO: panic message");
+                // if let Some(logger) = api::get_logger() {
+                //     let _ = api::send_to_logger(parsed);
+                // }
             }
+            debug_mode::log(&format!("Parsing took: {}ns", start.elapsed().as_nanos()));
         }
         debug_mode::log(&format!("[{}] Reader task ended", addr_for_reader));
     });
@@ -167,18 +180,18 @@ pub async fn send_keep_alives(connections: &SharedConnections) {
     debug_mode::log("Keep-alive round complete.");
 }
 
-pub async fn log_to_api(mut msg: JsonValue) -> Result<(), reqwest::Error> {
+pub async fn log_to_api(mut msg: StreamData) -> Result<(), reqwest::Error> {
     let now = OffsetDateTime::now_utc();
     let timestamp = now.format(&well_known::Rfc3339).unwrap();
-    msg["timestamp"] = timestamp.into();
+    msg.timestamp = timestamp.into();
 
-    debug_mode::log(&msg.dump());
+    debug_mode::log(&msg.to_string());
 
     let client = Client::new();
     let response = client
         .post(config::api_url())
         .header(reqwest::header::CONTENT_TYPE, "application/json")
-        .body(msg.dump()) // JSON body
+        .body(msg.to_string()) // JSON body
         .send()
         .await?;
 
